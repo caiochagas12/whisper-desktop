@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from whisper_desktop.core import JobOptions, TranscriptionRunner, available_stem, destination_for
+from whisper_desktop.core import JobOptions, TranscriptionError, TranscriptionRunner, available_stem, destination_for
 
 
 class FakeProcess:
@@ -90,6 +90,88 @@ class CoreTests(unittest.TestCase):
             self.assertIn((0, "Transcrevendo", 78, "transcription"), observed)
             self.assertEqual(process_options[0]["env"]["PYTHONUTF8"], "1")
             self.assertEqual(process_options[0]["env"]["PYTHONIOENCODING"], "utf-8")
+
+    def test_cuda_log_retries_only_affected_video_once_in_fresh_staging(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            first, affected = root / "done.mp4", root / "cuda.mp4"
+            first.touch(); affected.touch()
+            calls = []
+
+            def fake_popen(command, **kwargs):
+                source = Path(command[3])
+                staging = Path(command[command.index("--output_dir") + 1])
+                calls.append((source.name, staging))
+                if source == affected and len([c for c in calls if c[0] == "cuda.mp4"]) == 1:
+                    process = FakeProcess(command, **kwargs)
+                    process.stdout = io.StringIO("torch.AcceleratorError: CUDA error: unknown error\nSkipping")
+                    return process
+                (staging / f"{source.stem}.txt").write_text("ok", encoding="utf-8")
+                return FakeProcess(command, **kwargs)
+
+            with patch("whisper_desktop.core.subprocess.Popen", side_effect=fake_popen):
+                results = TranscriptionRunner().run([first, affected], JobOptions())
+            self.assertEqual([r.source for r in results], [first, affected])
+            self.assertEqual([name for name, _ in calls], ["done.mp4", "cuda.mp4", "cuda.mp4"])
+            self.assertNotEqual(calls[1][1], calls[2][1])
+
+    def test_second_cuda_failure_returns_affected_and_remaining_queue(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            done, affected, later = [root / f"{name}.mp4" for name in ("done", "bad", "later")]
+            for source in (done, affected, later):
+                source.touch()
+
+            def fake_popen(command, **kwargs):
+                source = Path(command[3])
+                staging = Path(command[command.index("--output_dir") + 1])
+                if source == done:
+                    (staging / "done.txt").write_text("ok", encoding="utf-8")
+                    return FakeProcess(command, **kwargs)
+                process = FakeProcess(command, **kwargs)
+                process.stdout = io.StringIO("torch.AcceleratorError: CUDA error: unknown error\nSkipping")
+                return process
+
+            with patch("whisper_desktop.core.subprocess.Popen", side_effect=fake_popen):
+                with self.assertRaises(TranscriptionError) as caught:
+                    TranscriptionRunner().run([done, affected, later], JobOptions())
+            self.assertIn("nova tentativa", str(caught.exception).lower())
+            self.assertEqual(caught.exception.pending_files, (affected, later))
+            self.assertTrue((root / "done.txt").is_file())
+
+    def test_cancel_at_retry_does_not_start_another_process(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "video.mp4"
+            source.touch()
+            runner = TranscriptionRunner()
+            process = FakeProcess([])
+            process.stdout = io.StringIO("torch.AcceleratorError: CUDA error: unknown error")
+
+            def progress(seconds, state, percent, phase):
+                if phase == "retry":
+                    runner.cancel()
+
+            with patch("whisper_desktop.core.subprocess.Popen", return_value=process) as launch:
+                self.assertEqual(runner.run([source], JobOptions(), on_progress=progress), [])
+            launch.assert_called_once()
+            self.assertTrue(runner.cancelled)
+
+    def test_ticks_keep_last_known_percent(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "clip.mp4"
+            source.touch()
+            events = []
+
+            def fake_popen(command, **kwargs):
+                output = Path(command[command.index("--output_dir") + 1]) / "clip.txt"
+                output.write_text("ok", encoding="utf-8")
+                process = FakeProcess(command, **kwargs)
+                process.stdout = io.StringIO("Transcribing 78%\r")
+                return process
+
+            with patch("whisper_desktop.core.subprocess.Popen", side_effect=fake_popen):
+                TranscriptionRunner().run([source], JobOptions(), on_progress=lambda *args: events.append(args))
+            self.assertTrue(any(event[2] == 78 for event in events))
 
     def test_pythonw_parent_uses_console_python_for_whisper_child(self):
         with patch("whisper_desktop.core.sys.executable", r"C:\app\.venv\Scripts\pythonw.exe"):

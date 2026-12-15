@@ -18,7 +18,7 @@ class Worker(QThread):
     file_changed = Signal(int, int, str)
     progress = Signal(int, str, object, str)
     succeeded = Signal(list, bool)
-    failed = Signal(str, str)
+    failed = Signal(str, str, list)
 
     def __init__(self, files: list[Path], options: JobOptions) -> None:
         super().__init__()
@@ -35,9 +35,9 @@ class Worker(QThread):
                 lambda seconds, state, percent=None, phase="transcription": self.progress.emit(seconds, state, percent, phase))
             self.succeeded.emit([str(path) for result in results for path in result.outputs], self.runner.cancelled)
         except TranscriptionError as exc:
-            self.failed.emit(str(exc), exc.details)
+            self.failed.emit(str(exc), exc.details, [str(path) for path in exc.pending_files])
         except Exception as exc:
-            self.failed.emit("Ocorreu um erro durante a transcrição.", f"{type(exc).__name__}: {exc}")
+            self.failed.emit("Ocorreu um erro durante a transcrição.", f"{type(exc).__name__}: {exc}", [])
 
 
 class DropArea(QFrame):
@@ -69,6 +69,7 @@ class MainWindow(QMainWindow):
         self.settings = QSettings("WhisperDesktop", "WhisperDesktop")
         self.files: list[Path] = []
         self.current_video = ""
+        self._last_percent: int | None = None
         self.worker: Worker | None = None
         self.output_folder: Path | None = None
         self._build_ui()
@@ -144,6 +145,7 @@ class MainWindow(QMainWindow):
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
+        self._last_percent = None
         layout.addWidget(self.progress_bar)
         actions = QHBoxLayout()
         self.cancel_button = QPushButton("Cancelar")
@@ -237,16 +239,23 @@ class MainWindow(QMainWindow):
 
     def _file_changed(self, current: int, total: int, name: str) -> None:
         self.current_video = f"Vídeo {current} de {total} · {name}"
+        self._last_percent = None
+        self.progress_bar.setRange(0, 0)
         self.status_label.setText(f"Vídeo {current} de {total} · {name}")
 
     def _progress(self, seconds: int, state: str, percent: int | None = None, phase: str = "transcription") -> None:
+        if phase == "retry":
+            self.status_label.setText(f"{self.current_video} · {state}")
+            self.progress_bar.setRange(0, 0)
+            return
         phase_label = "Download do modelo" if phase == "download" else state
         percent_label = f" · {percent}%" if percent is not None else ""
         self.status_label.setText(f"{self.current_video} · {phase_label}{percent_label} · {seconds}s")
         if percent is not None:
+            self._last_percent = percent
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(percent)
-        else:
+        elif self._last_percent is None:
             self.progress_bar.setRange(0, 0)
 
     def cancel(self) -> None:
@@ -266,18 +275,25 @@ class MainWindow(QMainWindow):
                 import os
                 os.startfile(str(Path(paths[-1]).parent))
 
-    def _failed(self, message: str, details: str) -> None:
+    def _failed(self, message: str, details: str, pending_files: list[str]) -> None:
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.status_label.setText("Transcrição interrompida")
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Critical)
         box.setWindowTitle("Erro na transcrição")
-        box.setText(message)
+        self.files = [Path(path) for path in pending_files]
+        if pending_files:
+            box.setText(f"{message}\n\nO vídeo afetado e os vídeos restantes continuam na fila para reenvio manual.")
+            self.file_label.setText(f"{len(self.files)} vídeo(s) na fila · {self.files[0].name}")
+        else:
+            box.setText(message)
         box.setDetailedText(details or "Sem detalhes técnicos disponíveis.")
         box.setStandardButtons(QMessageBox.StandardButton.Ok)
         box.exec()
-        self._reset_after_job()
+        self.current_video = ""
+        self.cancel_button.setEnabled(False)
+        self._update_enabled()
 
     def _reset_after_job(self) -> None:
         self.files.clear()
