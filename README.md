@@ -36,3 +36,7 @@ Após a instalação, execute na raiz do projeto
 Os testes em `tests/` simulam a transcrição e verificam a interface, o progresso, o cancelamento e os arquivos de saída. Uma transcrição real de um vídeo curto em inglês foi validada no Windows 11 com uma RTX 5060 Ti e o modelo `turbo`. A instalação em um Windows limpo e a transcrição de vídeos longos ainda não foram validadas.
 
 Projeto independente que usa o OpenAI Whisper. A interface não é um produto oficial da OpenAI.
+
+## Licença
+
+O código do Whisper Desktop é distribuído sob a [licença MIT](LICENSE). As dependências e os modelos mantêm suas respectivas licenças.
