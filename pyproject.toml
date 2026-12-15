@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=70"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "whisper-desktop"
+version = "0.1.0"
+description = "Aplicativo local de transcrição de vídeos com OpenAI Whisper"
+requires-python = ">=3.13,<3.14"
+dependencies = ["PySide6>=6.8,<7"]
+
+[project.scripts]
+whisper-desktop = "whisper_desktop.app:main"
+
+[tool.setuptools.packages.find]
+include = ["whisper_desktop*"]
